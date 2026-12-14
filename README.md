@@ -43,6 +43,13 @@ I built it in two layers. The first layer writes every message from verified fac
    - A 20-second tick budget with deterministic fallback, so the bot never times out.
    - `/v1/teardown` wipes all state.
 
+5. **Adapts to injected context.** For every merchant the bot keeps a snapshot from its last message. When the judge pushes new numbers, the next message cites exactly what moved (e.g. "calls 18 → 27, views 2,410 → 3,100"), and messages written before the update are rewritten.
+6. **Reliability.**
+   - State (contexts, suppression, conversations) is saved to disk and reloaded, so a restart doesn't lose the 255 pushed contexts.
+   - The bot pings its own `/v1/healthz` every 10 minutes (`RENDER_EXTERNAL_URL`) so a free host never sleeps into a timeout.
+   - Questions about the merchant's own numbers (calls, views, CTR, offers, plan, customers, reviews) are answered straight from the context, even when the LLM budget is used up.
+   - The single CTA is phrased differently on each turn, so threads don't read like a script.
+
 ## Tradeoffs
 - **Being correct mattered more than being clever.** Many triggers in the generated dataset carry only placeholder payloads. In those cases the bot falls back to comparisons against peers, subscription state, or catalog offers clearly labelled as catalog suggestions. It never invents a competitor name, a price or a study. For festival triggers without details it uses fixed-date events only (Yoga Day, World No Tobacco Day, …).
 - **Rules first, LLM second.** This gives deterministic, testable behaviour within the 30-second limit and fully covers the judge's stress scenarios. The LLM can only improve on a draft that is already correct, never replace its facts.
@@ -60,6 +67,7 @@ uvicorn bot:app --host 0.0.0.0 --port 8080
 python generate_submission.py        # -> submission.jsonl (30 test pairs)
 python tests/harness.py              # full contract + replay checks against the local server
 python tests/test_llm_layer.py       # LLM layer tests (providers mocked)
+python tests/test_upgrades.py        # context-change adaptation, data Q&A, restart persistence
 # GET /v1/debug/llm shows provider, quota used and cache state
 ```
 Deploy: `render.yaml` is included (Render). Set `OPENROUTER_API_KEY` in the dashboard. The store is in memory, so run with a single worker and no restarts during the test.

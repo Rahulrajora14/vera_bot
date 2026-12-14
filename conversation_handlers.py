@@ -24,7 +24,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 import llm
-from composer import Ctx, _g, humanize, nice_date, num, pct
+from composer import Ctx, _g, humanize, nice_date, num, pct, pct1
 
 # --------------------------------------------------------------------------------------
 # State
@@ -436,19 +436,80 @@ def respond(state: ConversationState, merchant_message: str) -> dict:
         return _send(state, body, "binary_yes_stop", "Off-topic ask: polite boundary, steer back to the pending item.")
 
     if intent == "question":
-        fallback = _answer_question(ctx, msg, L, name)
+        fallback = _answer_question(ctx, msg, L, name, next_step(state, L))
         body = llm.reply(_llm_context(state), state.history, msg, fallback) or fallback
         return _send(state, body, "binary_yes_stop", "Merchant question answered from context only, then one next step.")
 
     # statement / engaged reply
-    fallback = L(f"Samajh gayi {name}. Isko dhyan mein rakh ke main draft tayyar kar deti hoon — reply YES aur aaj hi bhej dungi.",
-                 f"Got it {name}. I'll factor that in and prepare the draft — reply YES and you'll have it today.")
+    data = _data_answer(ctx, msg.lower(), L, name)
+    fallback = (data + " " if data else L(f"Samajh gayi {name}, isko dhyan mein rakh ke draft tayyar karti hoon. ",
+                                          f"Got it {name}, I'll factor that into the draft. ")) + next_step(state, L)
     body = llm.reply(_llm_context(state), state.history, msg, fallback) or fallback
     return _send(state, body, "binary_yes_stop", "Engaged reply acknowledged; advanced one step with a single YES.")
 
 
-def _answer_question(ctx: Ctx, msg: str, L, name: str) -> str:
+NEXT_HI = ["Reply YES aur main shuru kar deti hoon.", "Bas 'haan' likh dijiye — draft aaj hi aapke paas.",
+           "Ek word bhejiye — GO — aur kaam shuru.", "Theek lage toh YES bhej dijiye."]
+NEXT_EN = ["Reply YES and I'll get started.", "Just say 'go' and you'll have the draft today.",
+           "One word — GO — and it's in motion.", "If that works, send YES."]
+
+
+def next_step(state: "ConversationState", L) -> str:
+    """Single CTA, but phrased differently on each turn so the thread doesn't read like a script."""
+    i = sum(1 for h in state.history if h.get("role") == "bot") % 4
+    return L(NEXT_HI[i], NEXT_EN[i])
+
+
+def _data_answer(ctx: Ctx, t: str, L, name: str) -> Optional[str]:
+    """Answer 'my numbers' questions straight from the merchant context (works with no LLM budget)."""
+    pf, peer = ctx.perf, ctx.peer
+    agg = ctx.m.get("customer_aggregate") or {}
+    if re.search(r"\bcalls?\b|phone", t) and pf.get("calls") is not None:
+        pc = peer.get("avg_calls_30d")
+        return L(f"{name}, pichhle 30 din mein {num(pf['calls'])} calls aayi hain" + (f" (peer avg {num(pc)})" if pc else "") + ".",
+                 f"{name}, you got {num(pf['calls'])} calls in the last 30 days" + (f" (peer avg {num(pc)})" if pc else "") + ".")
+    if re.search(r"\bviews?\b|visib|kitne log", t) and pf.get("views") is not None:
+        pv = peer.get("avg_views_30d")
+        return L(f"{name}, 30 din mein listing ko {num(pf['views'])} views mile" + (f" (peer avg {num(pv)})" if pv else "") + ".",
+                 f"{name}, your listing had {num(pf['views'])} views in 30 days" + (f" (peer avg {num(pv)})" if pv else "") + ".")
+    if re.search(r"\bctr\b|click", t) and pf.get("ctr") is not None:
+        return L(f"{name}, aapka CTR {pct1(pf['ctr'])} hai" + (f", peer avg {pct1(peer['avg_ctr'])}" if peer.get("avg_ctr") else "") + ".",
+                 f"{name}, your CTR is {pct1(pf['ctr'])}" + (f" vs a peer avg of {pct1(peer['avg_ctr'])}" if peer.get("avg_ctr") else "") + ".")
+    if re.search(r"direction", t) and pf.get("directions") is not None:
+        return L(f"{name}, 30 din mein {num(pf['directions'])} direction requests aaye.", f"{name}, {num(pf['directions'])} direction requests in 30 days.")
+    if re.search(r"offer|deal|discount|scheme", t):
+        act = ctx.active_offers
+        if act:
+            return L(f"{name}, abhi live offer(s): {', '.join(act)}.", f"{name}, live offer(s) right now: {', '.join(act)}.")
+        cat = ctx.catalog(audience="new_user")
+        return L(f"{name}, abhi koi offer live nahi hai" + (f" — '{cat[0]}' jaisa service+price offer sabse achha kaam karta hai." if cat else "."),
+                 f"{name}, no offer is live right now" + (f" — a service+price offer like '{cat[0]}' works best." if cat else "."))
+    if re.search(r"plan|subscription|renew|expire", t) and ctx.m.get("subscription"):
+        sub = ctx.m["subscription"]
+        if sub.get("status") == "expired":
+            return L(f"{name}, aapka {sub.get('plan', '')} plan expired hai.", f"{name}, your {sub.get('plan', '')} plan has expired.")
+        return L(f"{name}, aapka {sub.get('plan', '')} plan active hai — {sub.get('days_remaining')} din baaki.",
+                 f"{name}, your {sub.get('plan', '')} plan is active with {sub.get('days_remaining')} days left.")
+    if re.search(r"customer|patient|member|lapsed|wapas", t) and agg:
+        lapsed = agg.get("lapsed_90d_plus") or agg.get("lapsed_180d_plus")
+        tot = agg.get("total_unique_ytd") or agg.get("total_active_members")
+        if tot or lapsed:
+            return L(f"{name}, is saal {num(tot)} unique customers" + (f", jinme se {num(lapsed)} kaafi time se wapas nahi aaye" if lapsed else "") + ".",
+                     f"{name}, {num(tot)} unique customers this year" + (f", {num(lapsed)} of whom haven't returned in a while" if lapsed else "") + ".")
+    if re.search(r"review|rating", t):
+        th = ctx.m.get("review_themes") or []
+        if th:
+            top = sorted(th, key=lambda r: -(r.get("occurrences_30d") or 0))[0]
+            return L(f"{name}, 30 din ke reviews mein sabse common theme: '{humanize(top.get('theme'))}' ({top.get('occurrences_30d')} reviews).",
+                     f"{name}, the most common theme in your last 30 days of reviews: '{humanize(top.get('theme'))}' ({top.get('occurrences_30d')} reviews).")
+    return None
+
+
+def _answer_question(ctx: Ctx, msg: str, L, name: str, nxt: str = "") -> str:
     t = msg.lower()
+    data = _data_answer(ctx, t, L, name)
+    if data:
+        return data + " " + (nxt or L("Isi ko behtar karne ka draft ready hai — reply YES.", "I have a draft ready to improve this — reply YES."))
     if re.search(r"(cost|price|charge|fee|kitna|paise|paisa|free\b)", t):
         return L(f"{name}, draft banana aur aapko bhejna mera kaam hai — aap approve karenge tabhi kuch live hoga. Reply YES aur draft bhejti hoon.",
                  f"{name}, preparing the draft is on me — nothing goes live until you approve it. Reply YES and I'll send it.")

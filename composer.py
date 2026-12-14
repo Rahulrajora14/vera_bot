@@ -115,6 +115,39 @@ def join_sentences(parts: list[str]) -> str:
 
 
 # --------------------------------------------------------------------------------------
+# Context-change tracking (judge injects updated merchant numbers mid-test)
+# --------------------------------------------------------------------------------------
+
+_TRACKED = [("performance", "views", "views"), ("performance", "calls", "calls"),
+            ("performance", "directions", "direction requests"), ("performance", "ctr", "CTR"),
+            ("performance", "leads", "leads"), ("customer_aggregate", "lapsed_180d_plus", "lapsed patients"),
+            ("customer_aggregate", "lapsed_90d_plus", "lapsed customers"),
+            ("customer_aggregate", "total_active_members", "active members"),
+            ("subscription", "days_remaining", "plan days left")]
+
+
+def describe_changes(old: dict, new: dict) -> list[dict]:
+    """Material metric changes between two versions of a merchant context."""
+    out = []
+    for sec, key, label in _TRACKED:
+        a, b = _g(old, sec, key), _g(new, sec, key)
+        if not isinstance(a, (int, float)) or not isinstance(b, (int, float)) or a == b:
+            continue
+        rel = (b - a) / a if a else 1.0
+        if key == "days_remaining" or abs(rel) >= 0.05:
+            out.append({"metric": label, "old": a, "new": b, "rel": rel})
+    old_off = {o.get("title"): o.get("status") for o in (old.get("offers") or [])}
+    for o in new.get("offers") or []:
+        if o.get("title") and old_off.get(o.get("title")) != o.get("status"):
+            out.append({"metric": "offer", "old": old_off.get(o.get("title")), "new": o.get("status"), "title": o.get("title")})
+    return out
+
+
+def _fmt_val(label: str, v: Any) -> str:
+    return pct1(v) if label == "CTR" else num(v)
+
+
+# --------------------------------------------------------------------------------------
 # Context accessors
 # --------------------------------------------------------------------------------------
 
@@ -131,6 +164,7 @@ class Ctx:
         self.kind = self.t.get("kind") or "generic"
         self.slug = self.cat.get("slug") or self.m.get("category_slug") or "generic"
         self.now = self._ref_now(now)
+        self.changes = (self.m.get("_changes") or []) if isinstance(self.m, dict) else []
 
     # ---- time ------------------------------------------------------------------
     def _ref_now(self, now: Optional[datetime]) -> datetime:
@@ -1465,6 +1499,29 @@ def h_trend(ctx: Ctx) -> dict:
                   [ctx.sal, q, "Reply YES"])
 
 
+def h_local_news(ctx: Ctx) -> dict:
+    head = ctx.p.get("headline") or ctx.p.get("title") or ctx.p.get("event") or humanize(ctx.p.get("topic"))
+    if not head:
+        return h_generic(ctx)
+    area = ctx.p.get("area") or ctx.p.get("locality") or ctx.locality
+    when = nice_date(ctx.p.get("date") or ctx.p.get("starts_at")) if (ctx.p.get("date") or ctx.p.get("starts_at")) else ""
+    impact = {"restaurants": ctx.L("aise din footfall aur delivery pattern dono badalte hain", "days like this shift both footfall and delivery"),
+              "salons": ctx.L("appointments reschedule hote hain — waitlist ready rakhein", "appointments get rescheduled — keep a waitlist ready"),
+              "gyms": ctx.L("class attendance pe seedha asar padta hai", "class attendance takes a direct hit"),
+              "pharmacies": ctx.L("emergency aur home-delivery demand badhti hai", "emergency and home-delivery demand rises"),
+              "dentists": ctx.L("appointments miss hone ke chances badhte hain", "no-shows tend to rise")}.get(ctx.slug, "")
+    off, own = ctx.best_offer()
+    body = join_sentences([
+        ctx.L(f"{ctx.sal}, local update: {head}" + (f" ({area}" + (f", {when}" if when else "") + ")" if area else "") + ".",
+              f"{ctx.sal}, local update: {head}" + (f" ({area}" + (f", {when}" if when else "") + ")" if area else "") + "."),
+        (impact[0].upper() + impact[1:] + ".") if impact else "",
+        ctx.L(f"Main customers ke liye ek short heads-up post draft kar doon{(' — ' + off + ' ke saath') if off and own else ''}? Reply YES.",
+              f"Shall I draft a short heads-up post for customers{(' featuring ' + off) if off and own else ''}? Reply YES."),
+    ])
+    return result(ctx, body, "binary_yes_stop", "Local news event mapped to a category-specific operational impact; one YES.",
+                  [ctx.sal, head, "Reply YES"])
+
+
 def h_generic(ctx: Ctx) -> dict:
     """Fallback for unknown kinds: surface the trigger's own facts + one merchant anchor."""
     kind = humanize(ctx.kind)
@@ -1491,11 +1548,17 @@ def h_generic(ctx: Ctx) -> dict:
     if not anchor and ctx.perf.get("views"):
         anchor = ctx.L(f"aapki listing ko 30 din mein {num(ctx.perf['views'])} views aur {num(ctx.perf.get('calls', 0))} calls mile",
                        f"your listing had {num(ctx.perf['views'])} views and {num(ctx.perf.get('calls', 0))} calls in 30 days")
+    off, own = ctx.best_offer()
+    gap = ctx.peer_metric_gap()
+    if gap and not anchor:
+        anchor = ctx.L(f"aapki 30-din {gap[0]} {num(gap[1])} hain vs peer avg {num(gap[2])}",
+                       f"your 30-day {gap[0]} are {num(gap[1])} vs a peer avg of {num(gap[2])}")
     body = join_sentences([
-        ctx.L(f"{ctx.sal}, {kind} update" + (f" — {'; '.join(facts)}." if facts else "."),
-              f"{ctx.sal}, {kind} update" + (f" — {'; '.join(facts)}." if facts else ".")),
-        ctx.L(f"Context: {anchor}." if anchor else "", f"Context: {anchor}." if anchor else ""),
-        ctx.L("Main iske hisaab se ek next step draft kar doon? Reply YES.", "Shall I draft the next step for this? Reply YES."),
+        ctx.L(f"{ctx.sal}, ek {kind} signal aaya hai" + (f" — {'; '.join(facts)}." if facts else "."),
+              f"{ctx.sal}, a {kind} signal just came in" + (f" — {'; '.join(facts)}." if facts else ".")),
+        ctx.L(f"Aapke account ke hisaab se: {anchor}." if anchor else "", f"For your listing: {anchor}." if anchor else ""),
+        ctx.L(f"Main iska seedha action — ek Google post{(' (' + off + ')') if off and own else ''} — draft kar doon? Reply YES.",
+              f"Shall I turn this into one concrete action — a Google post{(' featuring ' + off) if off and own else ''}? Reply YES."),
     ])
     return result(ctx, body, "binary_yes_stop", f"Unknown trigger kind '{kind}': surfaced payload facts + one merchant anchor.",
                   [ctx.sal, kind, "Reply YES"])
@@ -1535,6 +1598,8 @@ HANDLERS: dict[str, Callable[[Ctx], dict]] = {
     "bridal_followup": h_wedding_followup,
     "weather_heatwave": h_weather,
     "category_trend_movement": h_trend,
+    "local_news_event": h_local_news,
+    "local_event": h_local_news,
 }
 
 CUSTOMER_KINDS = {"recall_due", "appointment_tomorrow", "chronic_refill_due", "customer_lapsed_soft",
@@ -1558,4 +1623,18 @@ def compose_deterministic(category: dict, merchant: dict, trigger: dict, custome
             out = h_generic(ctx)
             out["rationale"] += f" (handler fallback: {type(e).__name__})"
     out["body"] = out["body"].strip()
+    line = change_line(ctx)
+    if line and customer is None and "\n" not in out["body"]:
+        parts = re.split(r"(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bMrs)(?<!\bNo)\. ", out["body"], maxsplit=1)
+        out["body"] = (parts[0] + ". " + line + " " + parts[1]) if len(parts) == 2 else (out["body"] + " " + line)
+        out["rationale"] += " Adapted to the latest merchant-data update (old -> new numbers cited)."
     return out
+
+
+def change_line(ctx: Ctx) -> str:
+    """One sentence on what moved since the previous merchant snapshot (only metrics not already in the body)."""
+    ch = [x for x in ctx.changes if x["metric"] != "offer"][:3]
+    if not ch:
+        return ""
+    bits = [f"{x['metric']} {_fmt_val(x['metric'], x['old'])} → {_fmt_val(x['metric'], x['new'])}" for x in ch]
+    return ctx.L(f"Latest update aapke numbers mein: {', '.join(bits)}.", f"Fresh numbers since my last check: {', '.join(bits)}.")

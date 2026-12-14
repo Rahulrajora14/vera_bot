@@ -12,6 +12,7 @@ Also exposes the brief's offline contract:
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -24,10 +25,12 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import llm
-from composer import compose_deterministic, parse_dt
+from composer import compose_deterministic, describe_changes, parse_dt
+import pickle
+import urllib.request
 from conversation_handlers import ConversationState, reset_memory, respond
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 START = time.time()
 SCOPES = ("category", "merchant", "customer", "trigger")
 TICK_BUDGET_S = 20.0
@@ -42,6 +45,75 @@ sent_suppression: set[str] = set()
 merchant_optout: set[str] = set()
 unanswered: dict[str, int] = {}                      # recipient -> proactive sends with no reply since
 sent_bodies_by_recipient: dict[str, set] = {}        # recipient -> bodies already sent (anti-repetition)
+
+
+baseline: dict[str, dict] = {}                       # merchant_id -> snapshot at our last message (for "what changed")
+STATE_FILE = os.environ.get("VERA_STATE_FILE", "/tmp/vera_state.pkl")
+_dirty = threading.Event()
+
+
+def _merchant(mid: Optional[str]) -> Optional[dict]:
+    """Merchant context + what moved since the last snapshot we messaged them on."""
+    m = _get("merchant", mid)
+    if not m:
+        return None
+    base = baseline.get(mid)
+    if base is not None and base is not m:
+        ch = describe_changes(base, m)
+        if ch:
+            return dict(m, _changes=ch)
+    return m
+
+
+def _save_state() -> None:
+    try:
+        with _lock:
+            blob = pickle.dumps({"contexts": contexts, "conversations": conversations, "sent_suppression": sent_suppression,
+                                 "merchant_optout": merchant_optout, "unanswered": unanswered, "baseline": baseline,
+                                 "sent_bodies_by_recipient": sent_bodies_by_recipient})
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(blob)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        pass
+
+
+def _load_state() -> None:
+    try:
+        with open(STATE_FILE, "rb") as fh:
+            s = pickle.load(fh)
+        with _lock:
+            contexts.update(s.get("contexts", {}))
+            conversations.update(s.get("conversations", {}))
+            sent_suppression.update(s.get("sent_suppression", set()))
+            merchant_optout.update(s.get("merchant_optout", set()))
+            unanswered.update(s.get("unanswered", {}))
+            baseline.update(s.get("baseline", {}))
+            sent_bodies_by_recipient.update(s.get("sent_bodies_by_recipient", {}))
+    except Exception:
+        pass
+
+
+def _saver_loop() -> None:
+    while True:
+        _dirty.wait()
+        time.sleep(3)
+        _dirty.clear()
+        _save_state()
+
+
+def _keepalive_loop() -> None:
+    """Free hosts sleep after ~15 idle minutes; a sleeping bot times out the judge's first calls."""
+    url = (os.environ.get("KEEPALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").rstrip("/")
+    if not url:
+        return
+    while True:
+        time.sleep(int(os.environ.get("KEEPALIVE_SECONDS", "600")))
+        try:
+            urllib.request.urlopen(url + "/v1/healthz", timeout=20).read()
+        except Exception:
+            pass
 
 
 def _recipient(mid: Optional[str], cust_id: Optional[str]) -> str:
@@ -103,12 +175,13 @@ def _ver(scope: str, cid: Optional[str]) -> Optional[int]:
 def _resolve(trg: dict) -> tuple:
     """(merchant, category, customer, fingerprint) for a trigger, from the freshest stored contexts."""
     mid = trg.get("merchant_id") or (trg.get("payload") or {}).get("merchant_id")
-    merchant = _get("merchant", mid)
+    merchant = _merchant(mid)
     slug = (merchant or {}).get("category_slug")
     category = _get("category", slug) or {}
     cust_id = trg.get("customer_id") or (trg.get("payload") or {}).get("customer_id")
     customer = _get("customer", cust_id) if cust_id else None
-    fp = (_ver("trigger", trg.get("id")), _ver("merchant", mid), _ver("category", slug), _ver("customer", cust_id))
+    fp = (_ver("trigger", trg.get("id")), _ver("merchant", mid), _ver("category", slug), _ver("customer", cust_id),
+          json.dumps((merchant or {}).get("_changes"), default=str))
     return merchant, category, customer, fp
 
 
@@ -208,10 +281,12 @@ async def push_context(request: Request):
             return JSONResponse(status_code=409, content={"accepted": False, "reason": "stale_version",
                                                           "current_version": cur["version"]})
         contexts[(scope, cid)] = {"version": version, "payload": payload}
+        if scope == "merchant" and cid not in baseline:
+            baseline[cid] = cur["payload"] if cur else payload
         # keep in-flight conversations on the freshest data
         for st in conversations.values():
             if scope == "merchant" and st.merchant_id == cid:
-                st.merchant = payload
+                st.merchant = _merchant(cid) or payload
             elif scope == "customer" and st.customer_id == cid:
                 st.customer = payload
             elif scope == "category" and (st.merchant or {}).get("category_slug") == cid:
@@ -226,6 +301,7 @@ async def push_context(request: Request):
                     and (rec["payload"].get(key) == cid) and tid in precomputed]
     for tid in todo:
         _schedule_precompute(tid)
+    _dirty.set()
     return {"accepted": True, "ack_id": f"ack_{cid}_v{version}", "stored_at": _now_iso()}
 
 
@@ -249,7 +325,7 @@ async def tick(request: Request):
             if skey in sent_suppression:
                 continue
             mid = trg.get("merchant_id") or (trg.get("payload") or {}).get("merchant_id")
-            merchant = _get("merchant", mid)
+            merchant = _merchant(mid)
             if not merchant or mid in merchant_optout:
                 continue
             category = _get("category", merchant.get("category_slug")) or {}
@@ -331,6 +407,8 @@ async def tick(request: Request):
             conversations[conv_id] = st
             sent_suppression.add(skey)
             unanswered[rkey] = unanswered.get(rkey, 0) + 1
+            if not cust_id:
+                baseline[mid] = _get("merchant", mid)   # changes are now "since this message"
             actions.append({
                 "conversation_id": conv_id, "merchant_id": mid, "customer_id": cust_id,
                 "send_as": out["send_as"], "trigger_id": tid,
@@ -338,6 +416,8 @@ async def tick(request: Request):
                 "body": out["body"], "cta": out["cta"], "suppression_key": out["suppression_key"],
                 "rationale": out["rationale"],
             })
+    if actions:
+        _dirty.set()
     return {"actions": actions}
 
 
@@ -355,7 +435,7 @@ async def reply(request: Request):
     with _lock:
         st = conversations.get(conv_id)
         if st is None:
-            merchant = _get("merchant", mid) or {}
+            merchant = _merchant(mid) or {}
             category = _get("category", merchant.get("category_slug")) or {}
             customer = _get("customer", cust_id) if cust_id else None
             st = ConversationState(conversation_id=conv_id, merchant_id=mid, customer_id=cust_id,
@@ -389,6 +469,7 @@ async def reply(request: Request):
                                                                        out.get("rationale", ""), re.I):
         with _lock:
             merchant_optout.add(st.merchant_id)
+    _dirty.set()
     if out.get("action") == "send" and not (out.get("body") or "").strip():
         out = {"action": "wait", "wait_seconds": 600, "rationale": "Nothing useful to add right now."}
     return out
@@ -401,6 +482,9 @@ async def debug_llm():
 
 @app.on_event("startup")
 async def _startup():
+    _load_state()
+    threading.Thread(target=_saver_loop, daemon=True).start()
+    threading.Thread(target=_keepalive_loop, daemon=True).start()
     _bg.submit(llm.warmup)
 
 
@@ -415,7 +499,12 @@ async def teardown():
         sent_bodies_by_recipient.clear()
         precomputed.clear()
         inflight.clear()
+        baseline.clear()
     reset_memory()
+    try:
+        os.remove(STATE_FILE)
+    except OSError:
+        pass
     return {"ok": True, "wiped_at": _now_iso()}
 
 
